@@ -377,20 +377,22 @@ public class InstanceServiceImpl implements InstanceService {
             operationStatus = OperationStatus.FAILED;
         }
         instanceRepository.save(instancePO);
-        // 删除网络信息
-        instanceNetworkRepository.deleteByInstanceId(id, date);
-        // 删除备份信息
-        backupRepository.deleteByInstanceId(id, date);
-        // 删除备份策略信息
-        backupPolicyRepository.deleteByInstanceId(id, date);
-        // 删除配置信息
-        configInstanceParamRepository.deleteByInstanceId(id, date);
-        configChangeHistoryRepository.deleteByInstanceId(id, date);
-        // 删除实例扩展数据
-        extraMetaService.deleteByInstanceId(id, date);
-        // 删除事件信息
-        instanceEventRepository.deleteByInstanceId(id, date);
-        logger.info("[InstanceServiceImpl.deleteInstanceCallback] instance {} is deleted!", id);
+        if (result) {
+            // 删除网络信息
+            instanceNetworkRepository.deleteByInstanceId(id, date);
+            // 删除备份信息
+            backupRepository.deleteByInstanceId(id, date);
+            // 删除备份策略信息
+            backupPolicyRepository.deleteByInstanceId(id, date);
+            // 删除配置信息
+            configInstanceParamRepository.deleteByInstanceId(id, date);
+            configChangeHistoryRepository.deleteByInstanceId(id, date);
+            // 删除实例扩展数据
+            extraMetaService.deleteByInstanceId(id, date);
+            // 删除事件信息
+            instanceEventRepository.deleteByInstanceId(id, date);
+        }
+        logger.info("[InstanceServiceImpl.deleteInstanceCallback] instance {}, result {}", id, result);
         InstanceDTO instanceDTO = new InstanceDTO();
         BeanUtil.copyNotNullProperties(instancePO, instanceDTO);
         // String projectId = getProjectIdByNamespace(instanceDTO.getClusterId(), instanceDTO.getNamespace());
