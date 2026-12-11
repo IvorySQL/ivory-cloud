@@ -21,11 +21,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,20 +44,33 @@ import org.mockito.junit.MockitoJUnitRunner;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronizationUtils;
 
+import com.highgo.cloud.constant.OperatorConstant;
+import com.highgo.cloud.enums.SwitchStatus;
 import com.highgo.platform.apiserver.model.dto.InstanceDTO;
 import com.highgo.platform.apiserver.service.InstanceService;
 import com.highgo.platform.configuration.K8sClientConfiguration;
 import com.highgo.platform.exception.InstanceException;
 import com.highgo.platform.operator.cr.DatabaseCluster;
 import com.highgo.platform.operator.cr.bean.DatabaseClusterSpec;
+import com.highgo.platform.operator.cr.bean.service.DatabaseService;
 import com.highgo.platform.operator.service.OperatorClusterSpecService;
 
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
 import io.fabric8.kubernetes.api.model.ObjectMeta;
+import io.fabric8.kubernetes.api.model.Service;
+import io.fabric8.kubernetes.api.model.ServiceBuilder;
+import io.fabric8.kubernetes.api.model.ServiceList;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.Watch;
+import io.fabric8.kubernetes.client.Watcher;
+import io.fabric8.kubernetes.client.WatcherException;
 import io.fabric8.kubernetes.client.dsl.MixedOperation;
 import io.fabric8.kubernetes.client.dsl.Resource;
+import io.fabric8.kubernetes.client.dsl.ServiceResource;
 
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -91,6 +110,15 @@ class CrServiceImplTest {
     @Mock
     private DatabaseClusterSpec spec;
 
+    @Mock
+    private MixedOperation<Service, ServiceList, ServiceResource<Service>> services;
+    @Mock
+    private ServiceResource<Service> nodeportService;
+    @Mock
+    private Watch nodeportWatch;
+    @Mock
+    private Executor monitorExecutor;
+
     private String clusterId = "123456";
     private String namespace = "nstest";
     private String crName = "test";
@@ -109,6 +137,100 @@ class CrServiceImplTest {
 
         doReturn(databaseCluster).when(databaseClusterResource).get();
 
+    }
+
+    @Test
+    void reportsTerminalNodeportWatchErrorsForOpenAndClose() {
+        Watcher<Service> opening = startNodeportSwitch(SwitchStatus.ON);
+        opening.onClose(new WatcherException("service watch disconnected"));
+        verify(instanceService).openNodeportSwitchCallback("instance-1", null, null, false);
+        verify(nodeportWatch).close();
+
+        Mockito.clearInvocations(nodeportWatch);
+        Watcher<Service> closing = startNodeportSwitch(SwitchStatus.OFF);
+        closing.onClose(new WatcherException("service watch disconnected"));
+        verify(instanceService).closeNodeportSwitchCallback("instance-1", false);
+        verify(nodeportWatch).close();
+        verifyNoMoreInteractions(instanceService);
+    }
+
+    @Test
+    void completesOnlyOnTheFirstMatchingLiveServiceEvent() {
+        Watcher<Service> watcher = startNodeportSwitch(SwitchStatus.ON);
+        Service allocated = new ServiceBuilder().withNewSpec().withType(OperatorConstant.NODEPORT)
+                .addNewPort().withPort(5432).withNodePort(30432).endPort().endSpec().build();
+        Service pending = new ServiceBuilder().withNewSpec().withType(OperatorConstant.NODEPORT).endSpec().build();
+
+        watcher.eventReceived(Watcher.Action.DELETED, allocated);
+        watcher.eventReceived(Watcher.Action.MODIFIED, pending);
+        verifyNoInteractions(instanceService, nodeportWatch);
+
+        watcher.eventReceived(Watcher.Action.ADDED, allocated);
+        watcher.eventReceived(Watcher.Action.MODIFIED, allocated);
+        watcher.onClose(new WatcherException("late watch error"));
+        verify(instanceService).openNodeportSwitchCallback("instance-1", 30432, null, true);
+        verify(nodeportWatch).close();
+        verifyNoMoreInteractions(instanceService, nodeportWatch);
+    }
+
+    @Test
+    void publishesNodeportResultsOnlyAfterTheRequestCommits() {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            Watcher<Service> watcher = startNodeportSwitch(SwitchStatus.ON);
+            watcher.onClose(new WatcherException("watch closed before request commit"));
+            verifyNoInteractions(instanceService, nodeportWatch);
+            TransactionSynchronizationUtils.invokeAfterCompletion(
+                    TransactionSynchronizationManager.getSynchronizations(),
+                    TransactionSynchronization.STATUS_COMMITTED);
+            verify(instanceService).openNodeportSwitchCallback("instance-1", null, null, false);
+            verify(nodeportWatch).close();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
+    void closesTheWatchWithoutPublishingAfterRequestRollback() {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            Watcher<Service> watcher = startNodeportSwitch(SwitchStatus.ON);
+            watcher.onClose(new WatcherException("watch closed before request rollback"));
+            TransactionSynchronizationUtils.invokeAfterCompletion(
+                    TransactionSynchronizationManager.getSynchronizations(),
+                    TransactionSynchronization.STATUS_ROLLED_BACK);
+            verifyNoInteractions(instanceService);
+            verify(nodeportWatch).close();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    private Watcher<Service> startNodeportSwitch(SwitchStatus switchStatus) {
+        InstanceDTO instanceDTO = new InstanceDTO();
+        instanceDTO.setId("instance-1");
+        instanceDTO.setClusterId(clusterId);
+        instanceDTO.setNamespace(namespace);
+        instanceDTO.setName(crName);
+        instanceDTO.setNodePortSwitch(switchStatus);
+
+        doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(monitorExecutor).execute(Mockito.any(Runnable.class));
+        when(databaseCluster.getSpec()).thenReturn(spec);
+        when(spec.getService()).thenReturn(new DatabaseService());
+        when(clientMock.services()).thenReturn(services);
+        when(services.inNamespace(namespace)).thenReturn(services);
+        when(services.withName(crName + "-ha")).thenReturn(nodeportService);
+        AtomicReference<Watcher<Service>> captured = new AtomicReference<>();
+        when(nodeportService.watch(Mockito.<Watcher<Service>>any())).thenAnswer(invocation -> {
+            captured.set(invocation.getArgument(0));
+            return nodeportWatch;
+        });
+
+        assertTrue(crServiceImpl.nodeportSwitch(instanceDTO));
+        return captured.get();
     }
 
     @Test

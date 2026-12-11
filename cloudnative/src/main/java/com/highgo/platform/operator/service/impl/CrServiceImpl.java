@@ -45,8 +45,10 @@ import io.fabric8.kubernetes.api.model.ObjectMeta;
 import io.fabric8.kubernetes.api.model.PersistentVolumeClaim;
 import io.fabric8.kubernetes.api.model.PersistentVolumeClaimList;
 import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.ServiceSpec;
 import io.fabric8.kubernetes.client.CustomResource;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.Watch;
 import io.fabric8.kubernetes.client.Watcher;
 import io.fabric8.kubernetes.client.WatcherException;
 
@@ -55,6 +57,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 
@@ -62,6 +66,8 @@ import javax.annotation.Resource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 @Service
@@ -86,6 +92,8 @@ public class CrServiceImpl implements CrService {
 
     @Resource
     OperatorCommonService operatorCommonService;
+    @Resource(name = "monitorExecutor")
+    private Executor monitorExecutor;
 
     @Autowired
     OperatorBackupsService operatorBackupsService;
@@ -325,49 +333,81 @@ public class CrServiceImpl implements CrService {
                 k8sClientConfiguration.getAdminKubernetesClientById(instanceDTO.getClusterId());
         DatabaseCluster databaseCluster = kubernetesClient.customResources(DatabaseCluster.class)
                 .inNamespace(instanceDTO.getNamespace()).withName(instanceDTO.getName()).get();
-        if (SwitchStatus.ON.equals(instanceDTO.getNodePortSwitch())) {
-            databaseCluster.getSpec().getService().setType(OperatorConstant.NODEPORT);
-            kubernetesClient.customResources(DatabaseCluster.class).inNamespace(instanceDTO.getNamespace())
-                    .withName(instanceDTO.getName()).patch(databaseCluster);
-            // io.fabric8.kubernetes.api.model.Service service = kubernetesClient.services()
-            // .inNamespace(instanceDTO.getNamespace()).withName(instanceDTO.getName() + "-ha").get();
-            kubernetesClient.services().inNamespace(instanceDTO.getNamespace()).withName(instanceDTO.getName() + "-ha")
-                    .watch(new Watcher<io.fabric8.kubernetes.api.model.Service>() {
+        boolean opening = SwitchStatus.ON.equals(instanceDTO.getNodePortSwitch());
+        String targetType = opening ? OperatorConstant.NODEPORT : OperatorConstant.CLUSTER_IP;
+        databaseCluster.getSpec().getService().setType(targetType);
+        kubernetesClient.customResources(DatabaseCluster.class).inNamespace(instanceDTO.getNamespace())
+                .withName(instanceDTO.getName()).patch(databaseCluster);
 
-                        @Override
-                        public void eventReceived(Action action, io.fabric8.kubernetes.api.model.Service resource) {
-                            Integer nodeport = resource.getSpec().getPorts().get(0).getNodePort();
-                            if (nodeport != null) {
-                                instanceService.openNodeportSwitchCallback(instanceDTO.getId(), nodeport, null, true);
-                                this.onClose();
+        CompletableFuture<Integer> result = new CompletableFuture<>();
+        Watch watch = kubernetesClient.services().inNamespace(instanceDTO.getNamespace())
+                .withName(instanceDTO.getName() + "-ha").watch(new Watcher<io.fabric8.kubernetes.api.model.Service>() {
+
+                    @Override
+                    public void eventReceived(Action action, io.fabric8.kubernetes.api.model.Service resource) {
+                        if (resource == null || (action != Action.ADDED && action != Action.MODIFIED)) {
+                            return;
+                        }
+                        ServiceSpec service = resource.getSpec();
+                        if (service == null || !targetType.equalsIgnoreCase(service.getType())) {
+                            return;
+                        }
+                        if (!opening) {
+                            result.complete(null);
+                        } else if (!CollectionUtils.isEmpty(service.getPorts())) {
+                            Integer port = service.getPorts().get(0).getNodePort();
+                            if (port != null && port > 0) {
+                                result.complete(port);
                             }
                         }
+                    }
 
-                        @Override
-                        public void onClose(WatcherException cause) {
+                    @Override
+                    public void onClose(WatcherException cause) {
+                        if (cause != null) {
+                            result.completeExceptionally(cause);
                         }
-                    });
-        } else {
-            databaseCluster.getSpec().getService().setType(OperatorConstant.CLUSTER_IP);
-            kubernetesClient.customResources(DatabaseCluster.class).inNamespace(instanceDTO.getNamespace())
-                    .withName(instanceDTO.getName()).patch(databaseCluster);
-            kubernetesClient.services().inNamespace(instanceDTO.getNamespace()).withName(instanceDTO.getName() + "-ha")
-                    .watch(new Watcher<io.fabric8.kubernetes.api.model.Service>() {
+                    }
+                });
 
-                        @Override
-                        public void eventReceived(Action action, io.fabric8.kubernetes.api.model.Service resource) {
-                            if (OperatorConstant.CLUSTER_IP.equalsIgnoreCase(resource.getSpec().getType())) {
-                                instanceService.closeNodeportSwitchCallback(instanceDTO.getId(), true);
-                                this.onClose();
-                            }
-                        }
-
-                        @Override
-                        public void onClose(WatcherException cause) {
-                        }
-                    });
-        }
+        publishNodeportResult(instanceDTO.getId(), opening, watch, result);
         return true;
+    }
+
+    private void publishNodeportResult(String id, boolean opening, Watch watch, CompletableFuture<Integer> result) {
+        Runnable publish = () -> result.handleAsync((port, cause) -> {
+            if (cause != null) {
+                logger.warn("Service watch failed while changing NodePort for instance {}", id, cause);
+            }
+            if (opening) {
+                instanceService.openNodeportSwitchCallback(id, port, null, cause == null);
+            } else {
+                instanceService.closeNodeportSwitchCallback(id, cause == null);
+            }
+            return null;
+        }, monitorExecutor).whenComplete((ignored, failure) -> {
+            watch.close();
+            if (failure != null) {
+                logger.error("Could not persist NodePort result for instance {}", id, failure);
+            }
+        });
+
+        // The watch can report an outcome before the request's OPENING or CLOSING state is committed.
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+
+                @Override
+                public void afterCompletion(int status) {
+                    if (status == STATUS_COMMITTED) {
+                        publish.run();
+                    } else {
+                        watch.close();
+                    }
+                }
+            });
+        } else {
+            publish.run();
+        }
     }
 
     /**

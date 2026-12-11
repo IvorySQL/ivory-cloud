@@ -862,12 +862,16 @@ public class InstanceServiceImpl implements InstanceService {
                     id, instanceDTO.getStatus());
             throw new InstanceException(InstanceError.INSTANCE_NOT_ALLOW_OPERATE);
         }
-        if (modifySwitchVO.getSwitchStatus().equals(instanceDTO.getNodePortSwitch())) {
+        boolean opening = SwitchStatus.ON.equals(modifySwitchVO.getSwitchStatus());
+        InstanceStatus failedStatus =
+                opening ? InstanceStatus.NODEPORT_OPEN_FAILED : InstanceStatus.NODEPORT_CLOSE_FAILED;
+        if (modifySwitchVO.getSwitchStatus().equals(instanceDTO.getNodePortSwitch())
+                && instanceDTO.getStatus() != failedStatus) {
             throw new InstanceException(InstanceError.INSTANCE_NO_CHANGE);
         }
         instanceDTO.setNodePortSwitch(modifySwitchVO.getSwitchStatus());
         instanceDTO.setUpdatedAt(CommonUtil.getUTCDate());
-        if (SwitchStatus.ON.equals(modifySwitchVO.getSwitchStatus())) {
+        if (opening) {
             instanceDTO.setStatus(InstanceStatus.NODEPORT_OPENING);
         } else {
             instanceDTO.setStatus(InstanceStatus.NODEPORT_CLOSING);
@@ -922,7 +926,7 @@ public class InstanceServiceImpl implements InstanceService {
             operationStatus = OperationStatus.SUCCESS;
         } else {
             instancePO.setStatus(InstanceStatus.NODEPORT_OPEN_FAILED);
-            operationStatus = OperationStatus.SUCCESS;
+            operationStatus = OperationStatus.FAILED;
         }
         instancePO.setUpdatedAt(CommonUtil.getUTCDate());
         instancePO.setUpdatedAt(CommonUtil.getUTCDate());
