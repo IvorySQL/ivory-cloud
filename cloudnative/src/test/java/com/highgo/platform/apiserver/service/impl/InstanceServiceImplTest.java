@@ -21,6 +21,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
@@ -34,6 +36,7 @@ import javax.persistence.Query;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -47,13 +50,18 @@ import org.springframework.data.jpa.domain.Specification;
 
 import com.highgo.cloud.enums.BackupStatus;
 import com.highgo.cloud.enums.InstanceStatus;
+import com.highgo.cloud.enums.OperationName;
+import com.highgo.cloud.enums.OperationStatus;
+import com.highgo.cloud.enums.SwitchStatus;
 import com.highgo.platform.apiserver.model.dto.InstanceDTO;
+import com.highgo.platform.apiserver.model.dto.OperationDTO;
 import com.highgo.platform.apiserver.model.po.BackupPO;
 import com.highgo.platform.apiserver.model.po.ExtraMetaPO;
 import com.highgo.platform.apiserver.model.po.InstanceNetworkPO;
 import com.highgo.platform.apiserver.model.po.InstancePO;
 import com.highgo.platform.apiserver.model.po.K8sClusterInfoPO;
 import com.highgo.platform.apiserver.model.vo.request.CreateInstanceVO;
+import com.highgo.platform.apiserver.model.vo.request.ModifySwitchVO;
 import com.highgo.platform.apiserver.model.vo.response.ActionResponse;
 import com.highgo.platform.apiserver.model.vo.response.InstanceCountVO;
 import com.highgo.platform.apiserver.model.vo.response.InstanceVO;
@@ -324,6 +332,42 @@ class InstanceServiceImplTest {
         Optional<BackupPO> optionalBackupPo = Optional.of(backupPO);
 
         return optionalBackupPo;
+    }
+
+    @Test
+    void reportsANodeportOpenFailureToTheClient() {
+        InstancePO instance = new InstancePO();
+        instance.setId("instance-1");
+        instance.setStatus(InstanceStatus.NODEPORT_OPENING);
+        when(instanceRepository.findById(instance.getId())).thenReturn(Optional.of(instance));
+
+        instanceServiceImpl.openNodeportSwitchCallback(instance.getId(), null, null, false);
+
+        assertEquals(InstanceStatus.NODEPORT_OPEN_FAILED, instance.getStatus());
+        verify(instanceRepository).save(instance);
+        verifyNoInteractions(instanceNetworkRepository);
+        ArgumentCaptor<OperationDTO> operation = ArgumentCaptor.forClass(OperationDTO.class);
+        verify(websocketService).sendMsgToUser(any(InstanceDTO.class), operation.capture());
+        assertEquals(OperationName.OPEN_NODEPORT, operation.getValue().getName());
+        assertEquals(OperationStatus.FAILED, operation.getValue().getStatus());
+    }
+
+    @Test
+    void retriesAFailedNodeportChangeInTheSameDirection() {
+        InstancePO instance = new InstancePO();
+        instance.setId("instance-1");
+        instance.setStatus(InstanceStatus.NODEPORT_OPEN_FAILED);
+        instance.setNodePortSwitch(SwitchStatus.ON);
+        when(instanceRepository.findById(instance.getId())).thenReturn(Optional.of(instance));
+
+        ModifySwitchVO request = mock(ModifySwitchVO.class);
+        when(request.getSwitchStatus()).thenReturn(SwitchStatus.ON);
+        instanceServiceImpl.modifyNodeportSwitch(instance.getId(), request);
+
+        ArgumentCaptor<InstanceDTO> retry = ArgumentCaptor.forClass(InstanceDTO.class);
+        verify(crService).nodeportSwitch(retry.capture());
+        assertEquals(InstanceStatus.NODEPORT_OPENING, retry.getValue().getStatus());
+        assertEquals(SwitchStatus.ON, retry.getValue().getNodePortSwitch());
     }
 
     @Test
