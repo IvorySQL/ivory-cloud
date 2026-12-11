@@ -517,13 +517,10 @@ public class CrServiceImpl implements CrService {
 
         Map<String, List<ConfigInstanceParamDTO>> changeParams = configInstanceParamDTOS
                 .stream()
-                .collect(Collectors.groupingBy(p -> p.getName()));
+                .collect(Collectors.groupingBy(ConfigInstanceParamDTO::getName));
 
-        runningParams.forEach((key, value) -> {
-            if (changeParams.keySet().contains(key)) {
-                runningParams.put(key, changeParams.get(key).get(0).getValue());
-            }
-        });
+        // Instance settings can include parameters absent from the current CR.
+        changeParams.forEach((name, changes) -> runningParams.put(name, changes.get(0).getValue()));
 
         dbClusterResource.patch(databaseCluster);
         // lcq TODO 修改参数
