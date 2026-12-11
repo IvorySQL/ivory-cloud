@@ -23,8 +23,11 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -39,12 +42,17 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 
+import com.highgo.platform.apiserver.model.dto.ConfigInstanceParamDTO;
 import com.highgo.platform.apiserver.model.dto.InstanceDTO;
+import com.highgo.platform.apiserver.service.ConfigService;
 import com.highgo.platform.apiserver.service.InstanceService;
 import com.highgo.platform.configuration.K8sClientConfiguration;
 import com.highgo.platform.exception.InstanceException;
 import com.highgo.platform.operator.cr.DatabaseCluster;
 import com.highgo.platform.operator.cr.bean.DatabaseClusterSpec;
+import com.highgo.platform.operator.cr.bean.patroni.DynamicConfiguration;
+import com.highgo.platform.operator.cr.bean.patroni.Patroni;
+import com.highgo.platform.operator.cr.bean.patroni.Postgresql;
 import com.highgo.platform.operator.service.OperatorClusterSpecService;
 
 import io.fabric8.kubernetes.api.model.KubernetesResourceList;
@@ -81,6 +89,9 @@ class CrServiceImplTest {
 
     @Mock
     private InstanceService instanceService;
+
+    @Mock
+    private ConfigService configService;
 
     @Mock
     private ObjectMeta metaData;
@@ -186,6 +197,51 @@ class CrServiceImplTest {
         doReturn(null).when(databaseClusterResource).get();
         assertFalse(crServiceImpl.isCrExist(clusterId, namespace, crName));
     }
+
+    @Test
+    void testApplyConfigParamAddsMissingPatroniParameter() {
+        InstanceDTO instance = new InstanceDTO();
+        instance.setId("instance-1");
+        instance.setClusterId(clusterId);
+        instance.setNamespace(namespace);
+        instance.setName(crName);
+        instance.setConfigChangeHistoryId("change-1");
+
+        ConfigInstanceParamDTO maxConnections = new ConfigInstanceParamDTO();
+        maxConnections.setName("max_connections");
+        maxConnections.setValue("150");
+        ConfigInstanceParamDTO statementTimeout = new ConfigInstanceParamDTO();
+        statementTimeout.setName("statement_timeout");
+        statementTimeout.setValue("2000");
+        instance.setConfigInstanceParamDTOS(Arrays.asList(maxConnections, statementTimeout));
+
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put("statement_timeout", "1000");
+        parameters.put("work_mem", "4MB");
+        DatabaseClusterSpec clusterSpec = new DatabaseClusterSpec();
+        clusterSpec.setPatroni(Patroni.builder()
+                .dynamicConfiguration(DynamicConfiguration.builder()
+                        .postgresql(Postgresql.builder().parameters(parameters).build())
+                        .build())
+                .build());
+        doReturn(clusterSpec).when(databaseCluster).getSpec();
+
+        when(databaseClusterResource.patch(databaseCluster)).thenAnswer(invocation -> {
+            DatabaseCluster patched = invocation.getArgument(0);
+            Map<String, String> applied =
+                    patched.getSpec().getPatroni().getDynamicConfiguration().getPostgresql().getParameters();
+            assertEquals("150", applied.get("max_connections"));
+            assertEquals("2000", applied.get("statement_timeout"));
+            assertEquals("4MB", applied.get("work_mem"));
+            return patched;
+        });
+
+        crServiceImpl.applyConfigParam(instance);
+
+        verify(databaseClusterResource).patch(databaseCluster);
+        verify(configService).modifyParametersCallback("instance-1", "change-1", true);
+    }
+
     @Test
     void testPatchCrResource() {
         InstanceDTO instanceDTO = new InstanceDTO();
