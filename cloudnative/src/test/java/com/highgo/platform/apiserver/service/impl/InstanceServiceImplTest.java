@@ -18,14 +18,21 @@
 package com.highgo.platform.apiserver.service.impl;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 
@@ -34,6 +41,7 @@ import javax.persistence.Query;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -47,7 +55,10 @@ import org.springframework.data.jpa.domain.Specification;
 
 import com.highgo.cloud.enums.BackupStatus;
 import com.highgo.cloud.enums.InstanceStatus;
+import com.highgo.cloud.enums.OperationName;
+import com.highgo.cloud.enums.OperationStatus;
 import com.highgo.platform.apiserver.model.dto.InstanceDTO;
+import com.highgo.platform.apiserver.model.dto.OperationDTO;
 import com.highgo.platform.apiserver.model.po.BackupPO;
 import com.highgo.platform.apiserver.model.po.ExtraMetaPO;
 import com.highgo.platform.apiserver.model.po.InstanceNetworkPO;
@@ -354,6 +365,57 @@ class InstanceServiceImplTest {
         ActionResponse actionResponse = instanceServiceImpl.deleteInstance(instanceId);
 
         assertEquals(actionResponse.getCode(), ActionResponse.actionSuccess().getCode());
+    }
+
+    @Test
+    void testDeleteInstanceCallbackPreservesMetadataOnFailure() {
+        String instanceId = "instance";
+        InstancePO instance = new InstancePO();
+        instance.setId(instanceId);
+        instance.setStatus(InstanceStatus.DELETING);
+        when(instanceRepository.findById(instanceId)).thenReturn(Optional.of(instance));
+
+        instanceServiceImpl.deleteInstanceCallback(instanceId, false);
+
+        assertEquals(InstanceStatus.DELETE_FAILED, instance.getStatus());
+        assertFalse(instance.getIsDeleted());
+        assertNull(instance.getDeletedAt());
+        verify(instanceRepository).save(instance);
+        verifyNoInteractions(instanceNetworkRepository, backupRepository, backupPolicyRepository,
+                configInstanceParamRepository, configChangeHistoryRepository, extraMetaService,
+                instanceEventRepository);
+        ArgumentCaptor<OperationDTO> operation = ArgumentCaptor.forClass(OperationDTO.class);
+        verify(websocketService).sendMsgToUser(any(InstanceDTO.class), operation.capture());
+        assertEquals(OperationName.DELETE_INSTANCE, operation.getValue().getName());
+        assertEquals(OperationStatus.FAILED, operation.getValue().getStatus());
+    }
+
+    @Test
+    void testDeleteInstanceCallbackCleansMetadataAfterConfirmation() {
+        String instanceId = "instance";
+        InstancePO instance = new InstancePO();
+        instance.setId(instanceId);
+        instance.setStatus(InstanceStatus.DELETE_FAILED);
+        when(instanceRepository.findById(instanceId)).thenReturn(Optional.of(instance));
+
+        instanceServiceImpl.deleteInstanceCallback(instanceId, true);
+
+        assertEquals(InstanceStatus.DELETED, instance.getStatus());
+        assertTrue(instance.getIsDeleted());
+        Date deletedAt = instance.getDeletedAt();
+        assertNotNull(deletedAt);
+        verify(instanceRepository).save(instance);
+        verify(instanceNetworkRepository).deleteByInstanceId(instanceId, deletedAt);
+        verify(backupRepository).deleteByInstanceId(instanceId, deletedAt);
+        verify(backupPolicyRepository).deleteByInstanceId(instanceId, deletedAt);
+        verify(configInstanceParamRepository).deleteByInstanceId(instanceId, deletedAt);
+        verify(configChangeHistoryRepository).deleteByInstanceId(instanceId, deletedAt);
+        verify(extraMetaService).deleteByInstanceId(instanceId, deletedAt);
+        verify(instanceEventRepository).deleteByInstanceId(instanceId, deletedAt);
+        ArgumentCaptor<OperationDTO> operation = ArgumentCaptor.forClass(OperationDTO.class);
+        verify(websocketService).sendMsgToUser(any(InstanceDTO.class), operation.capture());
+        assertEquals(OperationName.DELETE_INSTANCE, operation.getValue().getName());
+        assertEquals(OperationStatus.SUCCESS, operation.getValue().getStatus());
     }
 
     private List<ExtraMetaPO> findExtrameta() {
