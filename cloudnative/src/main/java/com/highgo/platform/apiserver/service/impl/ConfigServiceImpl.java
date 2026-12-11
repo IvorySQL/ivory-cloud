@@ -124,17 +124,7 @@ public class ConfigServiceImpl implements ConfigService {
         if (!InstanceAllowConstant.ALLOW_CONFIG_CHANGE_STATUS.contains(instanceDTO.getStatus())) {
             throw new InstanceException(InstanceError.INSTANCE_NOT_ALLOW_OPERATE);
         }
-        instanceDTO.setStatus(InstanceStatus.CONFIG_CHANGING);
-        // 1 config_change_history增加历史记录
-        ConfigChangeHistoryPO configChangeHistoryPO = new ConfigChangeHistoryPO();
-        configChangeHistoryPO.setDescription(modifyConfigChangeParam.getDescription());
-        configChangeHistoryPO.setInstanceId(id);
-        configChangeHistoryPO.setStatus(OperationStatus.PROCESSING);
-        configChangeHistoryPO.setCreatedAt(CommonUtil.getUTCDate());
-        configChangeHistoryPO = configChangeHistoryRepository.save(configChangeHistoryPO);
-        instanceDTO.setConfigChangeHistoryId(configChangeHistoryPO.getId());
-
-        // 2 config_change_param表增加流水记录
+        // Collect actual changes before saving a pending operation.
         List<ConfigChangeParamPO> configChangeParamPOList = new ArrayList<>(); // 流水表入库
         List<ConfigInstanceParamDTO> configInstanceParamDTOS = new ArrayList<>(); // 提交给cr执行变更
         List<ConfigChangeParamVO> configChangeParamVOS = modifyConfigChangeParam.getParams();
@@ -153,7 +143,6 @@ public class ConfigServiceImpl implements ConfigService {
                 configInstanceParamDTO.setValue(configChangeParamVO.getTargetValue());
                 configInstanceParamDTOS.add(configInstanceParamDTO);
                 ConfigChangeParamPO configChangeParamPO = new ConfigChangeParamPO();
-                configChangeParamPO.setConfigChangeHistoryId(configChangeHistoryPO.getId());
                 configChangeParamPO.setParamName(configChangeParamVO.getParamName());
                 configChangeParamPO.setTargetValue(configChangeParamVO.getTargetValue());
                 configChangeParamPO.setSourceValue(instanceParamPO.getValue());
@@ -164,9 +153,21 @@ public class ConfigServiceImpl implements ConfigService {
             // 无变更参数
             throw new InstanceException(InstanceError.INSTANCE_NO_CHANGE);
         }
+        // 1 config_change_history增加历史记录
+        ConfigChangeHistoryPO configChangeHistoryPO = new ConfigChangeHistoryPO();
+        configChangeHistoryPO.setDescription(modifyConfigChangeParam.getDescription());
+        configChangeHistoryPO.setInstanceId(id);
+        configChangeHistoryPO.setStatus(OperationStatus.PROCESSING);
+        configChangeHistoryPO.setCreatedAt(CommonUtil.getUTCDate());
+        String historyId = configChangeHistoryRepository.save(configChangeHistoryPO).getId();
+        instanceDTO.setConfigChangeHistoryId(historyId);
+
+        // 2 config_change_param表增加流水记录
+        configChangeParamPOList.forEach(change -> change.setConfigChangeHistoryId(historyId));
         configChangeParamRepository.saveAll(configChangeParamPOList);
 
         // 3 修改实例状态为更配中
+        instanceDTO.setStatus(InstanceStatus.CONFIG_CHANGING);
         InstancePO instancePO = new InstancePO();
         BeanUtil.copyNotNullProperties(instanceDTO, instancePO);
         instanceRepository.save(instancePO);
